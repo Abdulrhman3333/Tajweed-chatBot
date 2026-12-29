@@ -10,9 +10,6 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Amiri:ital,wght@0,400;0,700;1,400&family=Tajawal:wght@400;500;700;800&display=swap" rel="stylesheet">
 
-  <!-- Markdown Parser & HTML Sanitizer -->
-  <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
-  <script src="https://cdn.jsdelivr.net/npm/dompurify@3.1.6/dist/purify.min.js"></script>
 
   <style>
     :root {
@@ -441,6 +438,20 @@
       .msg-row { max-width: 94%; }
       .brand-text p { display: none; }
     }
+    .answer-section + .answer-section { margin-top: 12px; }
+    .answer-section h3 { margin: 0 0 4px; font-size: 0.95rem; }
+    .answer-section p { white-space: pre-wrap; }
+    .answer-source { font-size: 0.86rem; color: var(--text-muted); }
+    .msg-bubble .video-link {
+      display: inline-flex;
+      padding: 7px 12px;
+      margin: 4px 0 0 8px;
+      border-radius: 8px;
+      background: var(--primary-light);
+      color: var(--primary-dark);
+      font-weight: 700;
+      text-decoration: underline;
+    }
   </style>
 </head>
 <body>
@@ -471,7 +482,7 @@
 
     <div class="input-footer">
       <div id="input-area">
-        <textarea id="user-input" rows="1" placeholder="اكتب سؤالك في علم التجويد هنا..." autofocus></textarea>
+        <textarea id="user-input" rows="1" maxlength="1000" placeholder="اكتب سؤالك في علم التجويد هنا..." autofocus></textarea>
         <button id="send-btn" onclick="sendMessage()">
           <span>إرسال</span>
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" style="transform: scaleX(-1);">
@@ -485,34 +496,71 @@
   </div>
 
   <script>
-    const API_URL = "https://e0db8796-6c00-433a-8e7d-383cc61847a7.search.ai.cloudflare.com/chat/completions";
-    let conversationHistory = [];
-    let isStreaming = false;
+    const API_URL = "https://tajweed-web-api.itloha-sah.workers.dev/ask";
+    let isLoading = false;
 
     const messagesContainer = document.getElementById("messages");
     const userInput = document.getElementById("user-input");
     const sendBtn = document.getElementById("send-btn");
 
-    // Configure Marked for clean line breaks & GFM
-    if (window.marked) {
-      marked.setOptions({
-        breaks: true,
-        gfm: true
-      });
-    }
+    function renderReply(bubble, reply) {
+      bubble.replaceChildren();
 
-    function renderMarkdown(rawText) {
-      if (!rawText) return "";
-      if (window.marked && window.DOMPurify) {
-        const parsedHtml = marked.parse(rawText);
-        return DOMPurify.sanitize(parsedHtml);
+      function element(tag, value) {
+        const node = document.createElement(tag);
+        if (value) node.textContent = value;
+        return node;
       }
-      // Lightweight fallback if offline
-      return rawText
-        .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
-        .replace(/\*\*(.*?)\*\*/g, "<strong>$1</strong>")
-        .replace(/^&gt;\s?(.*)$/gm, "<blockquote>$1</blockquote>")
-        .replace(/\n/g, "<br>");
+
+      function section(label, ...contents) {
+        const group = element("section");
+        group.className = "answer-section";
+        if (label) group.append(element("h3", label));
+        group.append(...contents);
+        bubble.append(group);
+        return group;
+      }
+
+      const answer = reply.answer?.trim();
+      const definition = reply.definition?.trim();
+      if (answer) section(null, element("p", answer));
+      if (reply.supported === false) return;
+      if (definition && definition !== reply.title?.trim() && !answer?.includes(definition)) {
+        section("التعريف", element("p", definition));
+      }
+      if (reply.letters?.length) {
+        section("الحروف", element("p", reply.letters.join("، ")));
+      }
+      if (reply.examples?.length) {
+        const examples = element("ol");
+        for (const example of reply.examples) {
+          const item = element("li");
+          item.append(element("strong", example.text), " — ", example.explanation);
+          examples.append(item);
+        }
+        section("أمثلة", examples);
+      }
+      if (reply.sources?.length) {
+        const lessons = [...new Set(reply.sources.map(source => source.lesson || source.file))];
+        if (lessons.length) {
+          section("المصدر من المنهج", element("p", lessons.join("، "))).classList.add("answer-source");
+        }
+      }
+
+      const videoLinks = [];
+      for (const video of reply.videos ?? []) {
+        let url;
+        try { url = new URL(video.url); } catch { continue; }
+        if (url.origin !== "https://www.youtube.com" || url.pathname !== "/watch") continue;
+        const link = element("a", video.title || "شاهد الشرح");
+        link.className = "video-link";
+        link.href = url.href;
+        link.target = "_blank";
+        link.rel = "noopener noreferrer";
+        videoLinks.push(link);
+      }
+      if (videoLinks.length) section("شاهد الشرح", ...videoLinks);
+      if (!bubble.children.length) bubble.textContent = "لم يتم استلام رد. حاول مرة أخرى.";
     }
 
     function scrollToBottom() {
@@ -525,8 +573,7 @@
     }
 
     function clearChat() {
-      if (isStreaming) return;
-      conversationHistory = [];
+      if (isLoading) return;
       messagesContainer.innerHTML = `
         <div class="welcome-card" id="welcome-card">
           <h2>أهلاً بك في مساعد التجويد</h2>
@@ -592,82 +639,36 @@
 
     async function sendMessage() {
       const text = userInput.value.trim();
-      if (!text || isStreaming) return;
+      if (!text || isLoading) return;
 
-      isStreaming = true;
+      isLoading = true;
       sendBtn.disabled = true;
 
       // Add user message
       addMessage(text, "user");
-      conversationHistory.push({ role: "user", content: text });
 
       userInput.value = "";
       userInput.style.height = "auto";
 
       // Create assistant message bubble
       const assistantMsg = addMessage("", "assistant");
-      let fullText = "";
-
       try {
         const response = await fetch(API_URL, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            messages: conversationHistory,
-            stream: true
-          })
+          body: JSON.stringify({ question: text })
         });
-
+        const reply = await response.json();
         if (!response.ok) {
-          throw new Error(`HTTP ${response.status}`);
+          assistantMsg.bubble.textContent = reply.error || "تعذّر جلب الإجابة. حاول مرة أخرى.";
+          return;
         }
-
-        const reader = response.body.getReader();
-        const decoder = new TextDecoder("utf-8");
-        let sseBuffer = "";
-
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-
-          // Keep partial lines buffered across chunks so JSON.parse never breaks
-          sseBuffer += decoder.decode(value, { stream: true });
-          const lines = sseBuffer.split("\n");
-          sseBuffer = lines.pop();
-
-          for (const rawLine of lines) {
-            const line = rawLine.trim();
-            if (!line || !line.startsWith("data:")) continue;
-
-            const payload = line.slice(5).trim();
-            if (payload === "[DONE]") continue;
-
-            try {
-              const data = JSON.parse(payload);
-              const delta = data.choices?.[0]?.delta?.content;
-              if (delta) {
-                fullText += delta;
-                assistantMsg.bubble.innerHTML = renderMarkdown(fullText);
-                scrollToBottom();
-              }
-            } catch (parseErr) {
-              // Ignore malformed keep-alive comments if any
-            }
-          }
-        }
-
-        // Final render pass
-        if (fullText) {
-          assistantMsg.bubble.innerHTML = renderMarkdown(fullText);
-          conversationHistory.push({ role: "assistant", content: fullText });
-          attachCopyButton(assistantMsg.meta, () => fullText);
-        } else {
-          assistantMsg.bubble.textContent = "لم يتم استلام رد. حاول مرة أخرى.";
-        }
-      } catch (err) {
+        renderReply(assistantMsg.bubble, reply);
+        attachCopyButton(assistantMsg.meta, () => assistantMsg.bubble.innerText);
+      } catch {
         assistantMsg.bubble.textContent = "حدث خطأ أثناء الاتصال بالخادم. يرجى المحاولة مرة أخرى.";
       } finally {
-        isStreaming = false;
+        isLoading = false;
         sendBtn.disabled = false;
         userInput.focus();
         scrollToBottom();
